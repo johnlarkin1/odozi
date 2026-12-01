@@ -18,6 +18,38 @@ enum SpeechTranscriptionError: Error, Equatable {
     case transcriberUnavailable
     case unsupportedLocale
     case notRecording
+    /// A step of starting failed. `stage` says which one, `detail` carries the underlying
+    /// error (domain, code and description) so the failure can be diagnosed from the UI.
+    case startFailed(stage: StartStage, detail: String)
+
+    enum StartStage: String, Equatable {
+        case modelDownload = "speech model download"
+        case audioSession = "audio session"
+        case analyzer = "speech analyzer"
+        case audioFile = "audio file"
+        case audioEngine = "audio engine"
+    }
+
+    static func describe(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "\(nsError.domain) \(nsError.code): \(nsError.localizedDescription)"
+    }
+}
+
+/// Runs `body`, rethrowing any error as `.startFailed(stage:detail:)` so callers know which step failed.
+@MainActor
+private func startStage<T>(
+    _ stage: SpeechTranscriptionError.StartStage,
+    _ body: () async throws -> T
+) async throws -> T {
+    do {
+        return try await body()
+    } catch let error as SpeechTranscriptionError {
+        throw error
+    } catch {
+        speechLogger.error("Starting voice recording failed at \(stage.rawValue): \(error)")
+        throw SpeechTranscriptionError.startFailed(stage: stage, detail: SpeechTranscriptionError.describe(error))
+    }
 }
 
 /// Records from the microphone while transcribing live with `SpeechAnalyzer` (iOS 26), fully
@@ -68,13 +100,36 @@ final class SpeechTranscriptionService {
             reportingOptions: [.volatileResults],
             attributeOptions: []
         )
-        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-            try await request.downloadAndInstall()
+        try await startStage(.modelDownload) {
+            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                try await request.downloadAndInstall()
+            }
+        }
+
+        // `.record` only: `.duckOthers`/`.mixWithOthers` are valid only with `.playback`,
+        // `.playAndRecord` or `.multiRoute`, and passing one here makes `setCategory` throw
+        // (paramErr, -50) before recording starts.
+        let session = AVAudioSession.sharedInstance()
+        try await startStage(.audioSession) {
+            try session.setCategory(.record, mode: .default, options: [])
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
         }
 
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         let analyzerFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
         let (inputSequence, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+
+        // Undo whatever was started if a later step fails, so "Try again" starts clean.
+        var installedTap = false
+        func rollBack() async {
+            if installedTap { engine.inputNode.removeTap(onBus: 0) }
+            engine.stop()
+            continuation.finish()
+            resultsTask?.cancel()
+            resultsTask = nil
+            await analyzer.cancelAndFinishNow()
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
 
         finalizedText = ""
         volatileText = ""
@@ -91,27 +146,35 @@ final class SpeechTranscriptionService {
                 onTranscript(self.currentTranscript)
             }
         }
-        try await analyzer.start(inputSequence: inputSequence)
-
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.record, mode: .spokenAudio, options: [.duckOthers])
-        try session.setActive(true, options: .notifyOthersOnDeactivation)
 
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("voice-\(UUID().uuidString).m4a")
-        let writer = try TapWriter(
-            fileURL: fileURL,
-            inputFormat: inputFormat,
-            analyzerFormat: analyzerFormat,
-            continuation: continuation,
-            onLevel: onLevel
-        )
-        // The tap runs on the audio thread, so its block must not be main-actor isolated.
-        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat, block: writer.makeTapBlock())
-        engine.prepare()
-        try engine.start()
+        let writer: TapWriter
+        do {
+            try await startStage(.analyzer) {
+                try await analyzer.start(inputSequence: inputSequence)
+            }
+            writer = try await startStage(.audioFile) {
+                try TapWriter(
+                    fileURL: fileURL,
+                    inputFormat: inputFormat,
+                    analyzerFormat: analyzerFormat,
+                    continuation: continuation,
+                    onLevel: onLevel
+                )
+            }
+            // The tap runs on the audio thread, so its block must not be main-actor isolated.
+            input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat, block: writer.makeTapBlock())
+            installedTap = true
+            engine.prepare()
+            try await startStage(.audioEngine) { try engine.start() }
+        } catch {
+            await rollBack()
+            try? FileManager.default.removeItem(at: fileURL)
+            throw error
+        }
 
         self.analyzer = analyzer
         inputContinuation = continuation
