@@ -12,6 +12,27 @@ private struct FixedExtractor: JournalExtractor {
     }
 }
 
+private final class FailingVoiceRecorder: VoiceRecorder {
+    let error: Error
+
+    init(error: Error) {
+        self.error = error
+    }
+
+    func start(
+        onTranscript: @escaping @MainActor (String) -> Void,
+        onLevel: @escaping @MainActor (Float) -> Void
+    ) async throws {
+        throw error
+    }
+
+    func stop() async throws -> VoiceRecording {
+        throw SpeechTranscriptionError.notRecording
+    }
+
+    func cancel() async {}
+}
+
 @MainActor
 final class VoiceEntryViewModelTests: XCTestCase {
     private var container: ModelContainer!
@@ -168,5 +189,44 @@ final class VoiceEntryViewModelTests: XCTestCase {
 
         XCTAssertEqual(vm.phase, .idle)
         XCTAssertNil(todayEntry())
+    }
+
+    // MARK: - Start failures
+
+    private func failureMessage(for error: Error) async -> String? {
+        let vm = VoiceEntryViewModel(
+            modelContext: context,
+            recorder: FailingVoiceRecorder(error: error),
+            processor: VoiceNoteProcessor(extractor: ScriptedJournalExtractor()),
+            store: store
+        )
+        await vm.startRecording()
+        guard case let .failed(message) = vm.phase else { return nil }
+        return message
+    }
+
+    func testAudioSessionFailureShowsStageAndUnderlyingError() async throws {
+        let message = try await XCTUnwrap(failureMessage(for: SpeechTranscriptionError.startFailed(
+            stage: .audioSession,
+            detail: "NSOSStatusErrorDomain -50: The operation couldn't be completed."
+        )))
+        XCTAssertTrue(message.contains("audio session"))
+        XCTAssertTrue(message.contains("NSOSStatusErrorDomain -50"))
+        XCTAssertFalse(message.contains("speech model"))
+    }
+
+    func testModelDownloadFailureMentionsNetwork() async throws {
+        let message = try await XCTUnwrap(failureMessage(for: SpeechTranscriptionError.startFailed(
+            stage: .modelDownload,
+            detail: "NSURLErrorDomain -1009: offline"
+        )))
+        XCTAssertTrue(message.contains("network"))
+        XCTAssertTrue(message.contains("NSURLErrorDomain -1009"))
+    }
+
+    func testUnknownErrorShowsDomainAndCode() async throws {
+        let error = NSError(domain: "TestDomain", code: 42, userInfo: [NSLocalizedDescriptionKey: "boom"])
+        let message = try await XCTUnwrap(failureMessage(for: error))
+        XCTAssertTrue(message.contains("TestDomain 42: boom"))
     }
 }

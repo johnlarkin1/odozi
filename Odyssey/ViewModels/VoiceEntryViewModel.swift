@@ -306,8 +306,14 @@ final class VoiceEntryViewModel {
             return "Odozi needs microphone access to record. You can turn it on in Settings."
         case .transcriberUnavailable, .unsupportedLocale:
             return "On-device speech recognition isn't available for your language on this device yet."
-        case .notRecording, .none:
-            return "Couldn't start recording. If this is the first time, the speech model may need a network connection to download."
+        case .startFailed(.modelDownload, let detail):
+            return "Couldn't download the speech model. It needs a network connection the first time.\n\n(\(detail))"
+        case let .startFailed(stage, detail):
+            return "Couldn't start recording: the \(stage.rawValue) failed.\n\n(\(detail))"
+        case .notRecording:
+            return "Couldn't start recording. Please try again."
+        case .none:
+            return "Couldn't start recording.\n\n(\(SpeechTranscriptionError.describe(error)))"
         }
     }
 }
