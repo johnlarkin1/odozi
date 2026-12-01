@@ -60,7 +60,7 @@ private func startStage<T>(
 /// One recording at a time.
 @MainActor
 final class SpeechTranscriptionService {
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private var analyzer: SpeechAnalyzer?
     private var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
     private var resultsTask: Task<Void, Error>?
@@ -147,6 +147,9 @@ final class SpeechTranscriptionService {
             }
         }
 
+        // A fresh engine per recording: the input node's format is fixed when first read, so an
+        // engine reused after a failed or interrupted start can carry a stale format.
+        engine = AVAudioEngine()
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
         let fileURL = FileManager.default.temporaryDirectory
